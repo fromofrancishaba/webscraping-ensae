@@ -1,0 +1,36 @@
+---
+title: "Small test, Session 1"
+output: html_document
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+# the Python used by R needs the "requests" package: install it if missing
+if (!reticulate::py_module_available("requests")) reticulate::py_install("requests")
+```
+
+## R
+
+```{r first-request-r}
+library(httr2)
+
+url <- "https://quotes.toscrape.com/"
+resp <- request(url) |> req_perform()
+resp_status(resp)
+resp_content_type(resp)
+substr(resp_body_string(resp), 1, 200)
+```
+
+## Python
+
+```{python first-request-python}
+import requests
+
+url = "https://quotes.toscrape.com/"
+r = requests.get(url)
+print(r.status_code)
+print(r.headers["Content-Type"])
+print(r.text[:200])
+```
