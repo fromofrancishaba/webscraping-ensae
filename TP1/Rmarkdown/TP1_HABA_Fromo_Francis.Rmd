@@ -1,0 +1,453 @@
+---
+title: 'TP1 : des listes à une API web'
+author: "HABA Fromo Francis"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+  word_document:
+    toc: true
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+# Je garde le code visible tout en évitant les messages de bibliotheques dans le rapport.
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+# Je normalise le chemin courant pour localiser le projet sans ambiguité.
+current_dir <- normalizePath(getwd(), winslash = "/", mustWork = TRUE)
+# Je retrouve la racine du TP même si le document est lance depuis un sous-dossier.
+project_dir <- if (basename(current_dir) %in% c("Rmarkdown", "Notebook")) dirname(current_dir) else current_dir
+# Je centralise les fichiers sources à l'emplacement exigé par la consigne.
+raw_dir <- file.path(project_dir, "data", "raw")
+# Le dossier est crée avant les sauvegardes pour que les écritures ne dépendent pas d'une préparation manuelle.
+dir.create(raw_dir, recursive = TRUE, showWarnings = FALSE)
+# Cette bibliotheque construit et envoie les requêtes HTTP.
+library(httr2)
+# Cette bibliotheque convertit les réponses entre JSON et objets R.
+library(jsonlite)
+# Ces outils simplifient les jointures et résumés tabulaires.
+library(dplyr)
+# Cette bibliotheque produit les graphiques de l'analyse.
+library(ggplot2)
+```
+
+# Objectifs et méthode
+
+Je récupère des indicateurs de la Banque mondiale pour les huit pays de l'UEMOA, de 2010 à 2023, puis des données météorologiques quotidiennes d'Open-Meteo pour Conakry en 2023. Je conserve les réponses JSON brutes avant de les transformer. Les données sont interrogées au moment de l'exécution : les résultats peuvent donc évoluer si les fournisseurs corrigent ou actualisent leurs séries.
+
+## A. Objets et listes
+
+### A1. Différence entre un vecteur et une liste
+
+```{r a1}
+# Ce vecteur sert à illustrer les objets numériques homogène en R.
+prices <- c(250, 300, 275)
+# Cette liste illustre le regroupement de champs de types différents.
+student <- list(name = "Awa", age = 22, courses = c("Statistics", "Web Scraping"))
+# La structure révèle les types et niveaux d'imbrication des objets.
+str(prices)
+# La structure révèle les types et niveaux d'imbrication des objets.
+str(student)
+```
+
+**Mon interprétation :** `prices` est un vecteur homogène de nombres, tandis que `student` est une liste nommée pouvant regrouper des éléments de types différents, dont un texte, un nombre et un autre vecteur.
+
+### A2. Accéder aux éléments
+
+```{r a2}
+# Cet accès illustre l'extraction d'un élément par clé ou position.
+student$name
+# Cet accès illustre l'extraction d'un élément par clé ou position.
+student$courses[2]
+# Cet accès illustre l'extraction d'un element par clé ou position.
+prices[length(prices)]
+```
+
+## B. Réponse de l'API Banque mondiale
+
+### B1. Interroger l'API
+
+```{r b1}
+# Cette adresse demande une courte serie de PIB pour inspecter le schema de l'API.
+url <- "https://api.worldbank.org/v2/country/SEN/indicator/NY.GDP.MKTP.CD?format=json&per_page=5"
+# Je conserve la réponse HTTP avant de contrôler son statut et son contenu.
+resp <- request(url) |> req_perform()
+# Le code HTTP distingue une réponse acceptée d'une erreur du service.
+resp_status(resp)
+# Le JSON est maintenant une structure R dont les champs sont accessibles.
+data <- resp_body_json(resp)
+```
+
+**Mon interprétation :** `request()` prépare la requête, `req_perform()` l'envoie, `resp_status()` affiche le statut HTTP et `resp_body_json()` transforme la réponse JSON en objets R. La réponse de la Banque mondiale contient généralement les métadonnées de pagination puis les enregistrements.
+
+### B2. Observer la structure
+
+```{r b2}
+# Ce comptage verifie la taille des composantes renvoyées par l'API.
+length(data)
+# La structure révèle les types et niveaux d'imbrication des objets.
+str(data[[1]])
+# Ce comptage verifie la taille des composantes renvoyées par l'API.
+length(data[[2]])
+# Cette metadonnée fixe le nombre de pages à parcourir.
+data[[1]]$pages
+```
+
+**Mon interprétation :** la réponse contient deux composantes : des métadonnées (dont le nombre de pages) et les enregistrements de la page actuelle. La requête demande cinq lignes par page; le nombre total est donc celui annoncé par l'API, et non le seul nombre visible sur la première page.
+
+### B3. Lire un enregistrement
+
+```{r b3}
+# Je sépare les observations des metadonnées de pagination.
+records <- data[[2]]
+# Un enrégistrement suffit pour verifier les noms et types de champs.
+first <- records[[1]]
+# J'inspecte ce champ pour verifier le schema d'un enrégistrement.
+first$date
+# J'inspecte ce champ pour verifier le schema d'un enregistrement.
+first$value
+# J'inspecte ce champ pour verifier le schema d'un enregistrement.
+first$country$value
+```
+
+### B4. PIB d'une année donnée
+
+```{r b4}
+# La recherche retrouve l'année sans dépendre de l'ordre des observations.
+gdp_of <- function(records, year) {
+  # Je repère les lignes de l'annee voulue sans supposer leur ordre.
+  match <- which(vapply(records, function(r) identical(as.character(year), r$date), logical(1)))
+  # Cette condition traite le cas limite avant de poursuivre le calcul.
+  if (length(match) == 0 || is.null(records[[match[1]]]$value)) return(NA_real_)
+  # La conversion rend la mesure utilisable dans les calculs statistiques.
+  as.numeric(records[[match[1]]]$value)
+# La fonction est complète et peut maintenant être appelée dans l'analyse.
+}
+# Je verifie le résultat de la fonction sur les données préparées.
+gdp_of(records, 2023)
+```
+
+### B5. Transformer la liste en tableau
+
+```{r b5}
+# La conversion rend les champs imbriqués disponibles comme colonnes.
+to_table <- function(records) {
+  # Je rassemble les champs extraits sous forme de colonnes.
+  data.frame(
+    # Le type entier permet de comparer et joindre les observations par année.
+    year = as.integer(vapply(records, function(r) r$date, character(1))),
+    # Les valeurs nulles restent manquantes au lieu d'être assimilées à zero.
+    value = vapply(records, function(r) if (is.null(r$value)) NA_real_ else as.numeric(r$value), numeric(1))
+  # Les arguments de l'appel courant sont maintenant complets.
+  )
+# La fonction est complète et peut maintenant être appelée dans l'analyse.
+}
+# Je verifie le resultat de la fonction sur les données préparées.
+to_table(records)
+```
+
+# Partie 2 : TP1
+
+## C. Appeler l'API
+
+### Q1. Fonction d'appel réutilisable
+
+```{r get-json}
+# Cette fonction rassemble les réglages communs aux appels API.
+get_json <- function(url, query = list(), retries = 3) {
+  # Je conserve la reponse HTTP avant de contrôler son statut et son contenu.
+  resp <- request(url) |>
+    # La liste devient des parametres nommes sans concatenation manuelle de l'URL.
+    req_url_query(!!!query) |>
+    # L'agent identifie au service l'usage pédagogique de la requête.
+    req_user_agent("ENSAE-course-TP1 (educational use)") |>
+    # La limite de temps empêche un appel bloqué de suspendre tout le rendu.
+    req_timeout(30) |>
+    # La politique de reprise distingue les pannes temporaires des erreurs définitives.
+    req_retry(
+      # Le nombre d'essais reste borne pour éviter une reprise sans fin.
+      max_tries = retries,
+      # Seuls la limitation de debit et les statuts serveur sont retentes.
+      is_transient = \(r) resp_status(r) %in% c(429, 500, 502, 503, 504)
+    # La reponse préparée passe à l'étape suivante de la chaine HTTP.
+    ) |>
+    # Les réglages précédents sont appliqués lors de l'envoi effectif au serveur.
+    req_perform()
+  # Le corps de la reponse devient une structure directement exploitable.
+  resp_body_json(resp)
+# La fonction est complète et peut maintenant être appelée dans l'analyse.
+}
+# Je capture l'erreur attendue afin qu'elle soit visible sans arrêter le document.
+tryCatch(
+  # Cet appel de contrôle verifie la reponse d'une adresse absente.
+  get_json("https://api.worldbank.org/v2/this-does-not-exist"),
+  # Je capture l'erreur attendue afin qu'elle soit visible sans arrêter le document.
+  error = function(e) conditionMessage(e)
+# Les arguments de l'appel courant sont maintenant complets.
+)
+```
+
+**Mes réponses :**
+
+- a. `!!!query` injecte chaque élément de la liste comme argument nommé à `req_url_query()`; cela permet de construire les paramètres d'URL sans les concaténer manuellement.
+- b. `req_timeout(30)` limite l'attente de la réponse à 30 secondes afin qu'une requête bloquée ne reste pas indéfiniment en cours.
+- c. Les statuts 429 et 500, 502, 503, 504 déclenchent un nouvel essai. Ils correspondent à une limitation temporaire ou à des erreurs serveur susceptibles de se résoudre. Un 404 indique que la ressource demandée n'existe pas; répéter la même requête ne la fera généralement pas apparaître.
+- d. La fonction renvoie le corps de la réponse décodé en objet R. Pour une adresse inexistante, `req_perform()` signale une erreur HTTP, que `tryCatch()` intercepte ici pour l'afficher.
+
+### Q2. Récupérer toutes les pages
+
+```{r pages}
+# Ces codes délimitent le périmetre géographique de l'analyse.
+waemu <- c("BEN", "BFA", "CIV", "GNB", "MLI", "NER", "SEN", "TGO")
+# La collecte paginée est factorisée pour reutiliser la même logique.
+wb_indicator <- function(indicator) {
+  # Cette adresse demande une courte serie de PIB pour inspecter le schema de l'API.
+  url <- paste0("https://api.worldbank.org/v2/country/", paste(waemu, collapse = ";"), "/indicator/", indicator)
+  # Cette liste accumule les observations issues de toutes les pages.
+  rows <- list()
+  # Le compteur suit la numérotation de pages fournie par le service.
+  page <- 1
+  # La boucle se poursuit tant que les metadonnées annoncent des pages restantes.
+  repeat {
+    # Je garde la reponse complète pour acceder aux données et aux metadonnées.
+    payload <- get_json(url, list(format = "json", date = "2010:2023", per_page = 50, page = page))
+    # Cette liste accumule les observations issues de toutes les pages.
+    rows <- c(rows, payload[[2]])
+    # Ce suivi rend visible la progression de la collecte.
+    cat("page", page, "of", payload[[1]]$pages, "\n")
+    # Cette condition traite le cas limite avant de poursuivre le calcul.
+    if (page >= payload[[1]]$pages) break
+    # Le compteur suit la numérotation de pages fournie par le service.
+    page <- page + 1
+    # La pause limite la cadence des requêtes adressees au service.
+    Sys.sleep(0.5)
+  # La fonction est complète et peut maintenant être appelée dans l'analyse.
+  }
+  # Je préserve la réponse brute pour pouvoir l'auditer et refaire le nettoyage.
+  writeLines(toJSON(rows, auto_unbox = TRUE, null = "null"), file.path(raw_dir, paste0("wb_", indicator, ".json")))
+  # Je renvoie l'ensemble des pages collecté à l'appelant.
+  rows
+# La fonction est complète et peut maintenant etre appelée dans l'analyse.
+}
+# Je recupère la serie de croissance pour les pays retenus.
+gdp_rows <- wb_indicator("NY.GDP.MKTP.KD.ZG")
+# Je recupère l'indicateur à comparer à la croissance.
+infl_rows <- wb_indicator("FP.CPI.TOTL.ZG")
+# Ce comptage verifie la taille des composantes renvoyées par l'API.
+length(gdp_rows)
+```
+
+**Mes réponses :**
+
+- a. La boucle lit le total de pages dans les métadonnées, puis s'arrête lorsque `page >= pages`.
+- b. La pagination limite la taille de chaque réponse. Ne lire que la première page exclurait les autres pays et/ou années présents dans les pages suivantes.
+- c. `Sys.sleep(0.5)` marque une pause entre les requêtes afin de réduire la sollicitation du service.
+- d. Conserver le JSON brut permet de vérifier les données d'origine, de refaire le nettoyage et de tracer plus facilement l'origine d'une anomalie.
+
+## D. Construire les tableaux
+
+### Q3. Des enregistrements au tableau propre
+
+```{r table}
+# La normalisation prépare les reponses de l'API aux jointures et aux statistiques.
+rows_to_df <- function(rows, name) {
+  # Le code ISO3 fournit une clé pays stable pour apparier les series.
+  iso3 <- vapply(rows, function(r) if (is.null(r$countryiso3code)) NA_character_ else r$countryiso3code, character(1))
+  # Le nom du pays rend les résultats interprétable dans les tableaux.
+  country <- vapply(rows, function(r) if (is.null(r$country$value)) NA_character_ else r$country$value, character(1))
+  # Le type entier permet de traiter l'année comme une variable temporelle.
+  year <- as.integer(vapply(rows, function(r) r$date, character(1)))
+  # Une valeur JSON nulle reste manquante au lieu de devenir un zero artificiel.
+  value <- vapply(rows, function(r) if (is.null(r$value)) NA_real_ else as.numeric(r$value), numeric(1))
+  # Cette table reunira les clés geographiques, temporelles et la mesure.
+  result <- data.frame(iso3 = iso3, country = country, year = year, value = value)
+  # Le nom de colonne indique quel indicateur la table transporte.
+  names(result)[4] <- name
+  # Je renvoie la table normalisée à l'appelant.
+  result
+# La fonction est complète et peut maintenant être appelée dans l'analyse.
+}
+# Cette table porte la croissance sous un nom de variable explicite.
+gdp <- rows_to_df(gdp_rows, "gdp_growth")
+# Cette table porte l'inflation sur les mêmes clés d'appariement.
+infl <- rows_to_df(infl_rows, "inflation")
+# La jointure aligne les mesures sur les mêmes pays et années.
+wb <- inner_join(gdp, infl, by = c("iso3", "country", "year"))
+# Les dimensions permettent de verifier le volume du tableau obtenu.
+dim(wb)
+# Ce diagnostic localise les variables touchées par des valeurs manquantes.
+colSums(is.na(wb))
+```
+
+**Mon interprétation :** une valeur nulle dans la réponse JSON est transformée en `NA` dans R; elle reste ainsi explicitement manquante plutôt que d'être prise pour zéro. La jointure intérieure conserve les couples pays-année communs aux deux indicateurs.
+
+### Q4. Météo quotidienne à Conakry en 2023
+
+```{r weather}
+# La fonction rend la collecte meteo reutilisable pour un lieu et une année.
+get_weather <- function(latitude, longitude, year) {
+  # Ces parametres fixent le lieu, la periode, les variables et le fuseau.
+  query <- list(
+    # Ces coordonnées fixent le point géographique de la collecte meteo.
+    latitude = latitude,
+    # Ces coordonnées fixent le point géographique de la collecte meteo.
+    longitude = longitude,
+    # Cette borne délimite la periode historique interrogée.
+    start_date = sprintf("%d-01-01", year),
+    # Cette borne délimite la periode historique interrogée.
+    end_date = sprintf("%d-12-31", year),
+    # Ces champs couvrent températures extremes et précipitation quotidienne.
+    daily = "temperature_2m_max,temperature_2m_min,precipitation_sum",
+    # Le fuseau local aligne les observations sur les dates de la ville.
+    timezone = "auto"
+  # Les arguments de l'appel courant sont maintenant complets.
+  )
+  # Je garde la réponse complète pour acceder aux données et aux metadonnées.
+  payload <- get_json("https://archive-api.open-meteo.com/v1/archive", query)
+  # Je preserve la réponse brute pour pouvoir l'auditer et refaire le nettoyage.
+  writeLines(toJSON(payload, auto_unbox = TRUE, null = "null"), file.path(raw_dir, "weather.json"))
+  # Je rassemble les champs extraits sous forme de colonnes.
+  data.frame(
+    # Le type Date permet les regroupements temporels sans ambiguité de format.
+    date = as.Date(unlist(payload$daily$time), format = "%Y-%m-%d"),
+    # Cette colonne conserve l'extremum quotidien fourni par la source.
+    tmax = unlist(payload$daily$temperature_2m_max),
+    # Cette colonne conserve l'extremum quotidien fourni par la source.
+    tmin = unlist(payload$daily$temperature_2m_min),
+    # La précipitation est conservée en millimètres pour les cumuls mensuels.
+    rain = unlist(payload$daily$precipitation_sum)
+  # Les arguments de l'appel courant sont maintenant complets.
+  )
+# La fonction est complète et peut maintenant être appelée dans l'analyse.
+}
+# Je transforme les mesures quotidiennes en colonnes analysées ensuite.
+weather <- get_weather(latitude = 9.6412, longitude = -13.5784, year = 2023)
+# Les dimensions permettent de verifier le volume du tableau obtenu.
+dim(weather)
+```
+
+**Mon interprétation :** j'étudie Conakry plutôt que Dakar, sur l'année 2023. Les coordonnées sont celles du centre de Conakry, vérifiées dans OpenStreetMap via Nominatim. Le tableau quotidien doit contenir une ligne par date; les colonnes de température sont en degrés Celsius et la précipitation en millimètres.
+
+## E. Analyse
+
+### Q5. Statistiques et graphiques
+
+```{r stats}
+# Cette fonction compare le niveau et la dispersion de croissance par pays.
+summary_by_country <- function(wb) {
+  # Je commence le résumé à partir de la table qui contient les deux indicateurs.
+  wb |>
+    # Le regroupement fixe l'échelle à laquelle les statistiques sont calculées.
+    group_by(iso3, country) |>
+    # Je reduis les observations quotidiennes à une statistique par mois.
+    summarise(
+      # L'effectif indique combien de valeurs contribuent au résumé.
+      n = sum(!is.na(gdp_growth)),
+      # La moyenne compare le niveau de croissance entre pays.
+      mean_growth = mean(gdp_growth, na.rm = TRUE),
+      # La mediane limite l'influence des années atypiques.
+      median_growth = median(gdp_growth, na.rm = TRUE),
+      # L'écart-type décrit la variabilité des observations annuelles.
+      sd_growth = sd(gdp_growth, na.rm = TRUE),
+      # Le resultat final n'est pas conservé comme groupe pour les calculs suivants.
+      .groups = "drop"
+    # La réponse préparée passe à l'étape suivante de la chaine HTTP.
+    ) |>
+    # Le classement rend les valeurs extremes directement repérables.
+    arrange(desc(mean_growth))
+# La fonction est complète et peut maintenant être appelée dans l'analyse.
+}
+# Cette fonction met en regard les trajectoires annuelles des pays.
+plot_growth <- function(wb) {
+  # Je relie temps, mesure et pays pour distinguer chaque trajectoire.
+  ggplot(wb, aes(x = year, y = gdp_growth, color = country, group = country)) +
+    # Les segments mettent en evidence l'éevolution entre observations.
+    geom_line(na.rm = TRUE) +
+    # Les points signalent les années effectivement observées.
+    geom_point(na.rm = TRUE) +
+    # Les titres et unités rendent la figure lisible sans explication orale.
+    labs(title = "Croissance annuelle du PIB réel (2010-2023)", x = "Année", y = "Croissance du PIB (%)", color = "Pays") +
+    # Le style epure privilegie la lecture des donnees.
+    theme_minimal()
+# La fonction est complète et peut maintenant être appelée dans l'analyse.
+}
+# Cette fonction fait ressortir le cycle saisonnier des précipitations.
+plot_monthly_rain <- function(weather) {
+  # L'aggrégation mensuelle rend les cumuls comparables entre mois.
+  monthly <- weather |>
+    # Je cree une clé mensuelle à partir des dates quotidiennes.
+    mutate(month = as.Date(format(date, "%Y-%m-01"))) |>
+    # Le regroupement fixe l'échelle à laquelle les statistiques sont calculées.
+    group_by(month) |>
+    # Je reduis les observations quotidiennes a une statistique par mois.
+    summarise(rain_mm = sum(rain, na.rm = TRUE), .groups = "drop")
+  # Je relie temps, mesure et pays pour distinguer chaque trajectoire.
+  ggplot(monthly, aes(x = month, y = rain_mm)) +
+    # La hauteur des barres représente le cumul mensuel de pluie.
+    geom_col(fill = "#2787A5") +
+    # Les titres et unités rendent la figure lisible sans explication orale.
+    labs(title = "Précipitations mensuelles à Conakry (2023)", x = "Mois", y = "Précipitations totales (mm)") +
+    # Le style epure privilegie la lecture des données.
+    theme_minimal()
+# La fonction est complete et peut maintenant être appelée dans l'analyse.
+}
+# Le test mesure une association monotone sans prétendre à une causalité.
+test_growth_inflation <- function(wb) {
+  # Le calcul statistique porte uniquement sur les paires observées.
+  complete <- wb |> filter(!is.na(gdp_growth), !is.na(inflation))
+  # Spearman mesure une association de rangs sans imposer de linéarité.
+  cor.test(complete$gdp_growth, complete$inflation, method = "spearman", exact = FALSE)
+# La fonction est complète et peut maintenant être appelée dans l'analyse.
+}
+# Je garde le classement pour identifier les pays extremes.
+country_summary <- summary_by_country(wb)
+# J'examine le resultat complet avant d'en formuler l'interprétation.
+country_summary
+# Je verifie le resultat de la fonction sur les données preparées.
+plot_growth(wb)
+# Je verifie le resultat de la fonction sur les données preparées.
+plot_monthly_rain(weather)
+# Le resultat conserve le coefficient et la p-valeur pour la synthèse.
+growth_inflation_test <- test_growth_inflation(wb)
+# J'examine le résultat complet avant d'en formuler l'interprétation.
+growth_inflation_test
+```
+
+**Mon interprétation :** le tableau classe les pays selon leur croissance moyenne sur les années disponibles. Le test de Spearman mesure le sens et l'intensité d'une association monotone, pas un effet causal. Une p-valeur inférieure à 0,05 est un indice contre l'hypothèse d'absence d'association dans cet échantillon; elle ne mesure ni l'importance économique du lien ni la probabilité que l'hypothèse soit vraie.
+
+### Q6. Interprétation, limites et sources
+
+```{r interpretation, results='asis'}
+# Je sélectionne le pays dont la moyenne domine la periode observée.
+best <- country_summary |> filter(is.finite(mean_growth)) |> slice_max(mean_growth, n = 1, with_ties = FALSE)
+# Je sélectionne le pays situé au bas du classement des moyennes.
+worst <- country_summary |> filter(is.finite(mean_growth)) |> slice_min(mean_growth, n = 1, with_ties = FALSE)
+# Le coefficient indique le sens et l'intensité de l'association monotone.
+rho <- unname(growth_inflation_test$estimate)
+# La p-valeur sert à evaluer les données au regard de l'hypothese nulle.
+p_value <- growth_inflation_test$p.value
+# La formulation distingue evidence statistique et causalité.
+association <- if (p_value < 0.05) "l'association observée est statistiquement détectable au seuil de 5 %, sans établir une causalité" else "les données ne fournissent pas d'évidence statistique suffisante d'une association au seuil de 5 %"
+# Ce suivi rend visible la progression de la collecte.
+cat(sprintf(
+  # Ce modele de phrase combine les résultats sans figer les chiffres observés.
+  "Dans les données récupérées, je constate que %s a la croissance moyenne la plus forte (%.2f %%), tandis que %s a la plus faible (%.2f %%). La corrélation de Spearman entre croissance et inflation vaut rho = %.3f avec une p-valeur de %.4g; %s.\n\n",
+  # Ces champs inserent dans la synthese les pays et les moyennes calculées.
+  best$country, best$mean_growth, worst$country, worst$mean_growth, rho, p_value, association
+# Les arguments de l'appel courant sont maintenant complets.
+))
+```
+
+**Limites que je retiens :**
+
+1. Les indicateurs macroéconomiques sont des séries annuelles révisables; les observations manquantes et la période restreinte peuvent modifier les statistiques.
+2. Une corrélation agrégée ne contrôle pas les autres facteurs économiques et ne démontre pas de causalité. Les données météorologiques concernent une seule ville et une seule année, donc elles ne décrivent pas toute la Guinée.
+
+**Sources et licences :**
+
+- Banque mondiale, API des indicateurs et World Development Indicators : <https://api.worldbank.org/> et <https://databank.worldbank.org/source/world-development-indicators>. Données sous licence **CC BY 4.0** (attribution à la Banque mondiale).
+- Open-Meteo, Historical Weather API : <https://open-meteo.com/en/docs/historical-weather-api>. Attribution requise; données sous licence **CC BY 4.0**.
+- OpenStreetMap/Nominatim, coordonnées de Conakry : <https://nominatim.openstreetmap.org/>. Données cartographiques © OpenStreetMap contributors, licence **ODbL**.
+
+Les appels sont effectués sans clé API ni mot de passe. Les fichiers bruts sont enregistrés dans `data/raw/` lorsque ce document est exécuté depuis le dossier `TP1`.
